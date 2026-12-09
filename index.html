@@ -338,8 +338,6 @@ const PALETTES = [
   {name:'Silk / Sand', bg1:'#fffdf9', bg0:'#f7f2eb', c0:'#e6cfb8', c1:'#d8d1cb', c2:'#ecdccb', hi:'#ffffff'},
   {name:'Silk / Lilac', bg1:'#fbfaff', bg0:'#f2f0f9', c0:'#cdc2ea', c1:'#bccaec', c2:'#e6d1e3', hi:'#ffffff'},
   {name:'Silk / Sage', bg1:'#fafcf9', bg0:'#f0f4ef', c0:'#bfd0c2', c1:'#cbd5c5', c2:'#dcd5c5', hi:'#ffffff'},
-  {name:'Silk / Dusk', bg1:'#fbf9fc', bg0:'#f2eef4', c0:'#dcbac7', c1:'#aebbd8', c2:'#cbc2de', hi:'#ffffff'},
-  {name:'Silk / Ink', bg1:'#2a2f3d', bg0:'#1b1e27', c0:'#6f7fb8', c1:'#5a6ba6', c2:'#8a95c4', hi:'#e9ecff'},
   // Dark — ribbons glow (screen blend) out of a near-black ground
   {name:'Silk / Dark', glow:1, bg1:'#06080f', bg0:'#101a2e', c0:'#3b5996', c1:'#324c82', c2:'#22314f', hi:'#b8c9ee'},
   {name:'Silk / Verdant', glow:1, bg1:'#070a09', bg0:'#13201a', c0:'#3f6a57', c1:'#355d4c', c2:'#22392f', hi:'#a9c7b6'},
@@ -737,7 +735,7 @@ function explore() {
   }
   if (lock.color) {
     const darkFam = !!S.pal.glow !== (Math.random() < 0.12);
-    const p = { ...pick(PALETTES.filter(q => darkFam ? q.glow : !q.glow && q.name !== 'Silk / Ink')) };
+    const p = { ...pick(PALETTES.filter(q => darkFam ? q.glow : !q.glow)) };
     if (Math.random() < 0.5) [p.c0, p.c1] = [p.c1, p.c0];
     n.pal = p;
   }
