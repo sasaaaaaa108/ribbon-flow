@@ -949,50 +949,111 @@ async function exportMp4(W, H, D, fps) {
   await download(new Blob([muxer.target.buffer], { type: 'video/mp4' }), 'mp4');
 }
 
+// Blue-noise threshold map (void-and-cluster, 64×64, built once). Unlike a Bayer grid it has no
+// visible cross-hatch, and because it is fixed per pixel the same colour always dithers the same
+// way → no shimmer between frames.
+let BLUE = null;
+function blueNoise(S = 64) {
+  if (BLUE) return BLUE;
+  const N = S * S, R = 4, sig2 = 2 * 1.9 * 1.9, ker = [];
+  for (let dy = -R * 2; dy <= R * 2; dy++) for (let dx = -R * 2; dx <= R * 2; dx++) ker.push([dx, dy, Math.exp(-(dx * dx + dy * dy) / sig2)]);
+  const bits = new Uint8Array(N), E = new Float64Array(N), rank = new Float32Array(N);
+  const splat = (p, s) => { const x = p % S, y = (p / S) | 0; for (const [dx, dy, w] of ker) E[((y + dy + S) % S) * S + ((x + dx + S) % S)] += s * w; };
+  let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const ones = Math.floor(N / 10);
+  for (let k = 0; k < ones; ) { const p = Math.floor(rnd() * N); if (!bits[p]) { bits[p] = 1; splat(p, 1); k++; } }
+  const tightest = () => { let b = -1, v = -1; for (let p = 0; p < N; p++) if (bits[p] && E[p] > v) { v = E[p]; b = p; } return b; };
+  const voidest = () => { let b = -1, v = Infinity; for (let p = 0; p < N; p++) if (!bits[p] && E[p] < v) { v = E[p]; b = p; } return b; };
+  for (;;) { const t = tightest(); bits[t] = 0; splat(t, -1); const v = voidest(); if (v === t) { bits[t] = 1; splat(t, 1); break; } bits[v] = 1; splat(v, 1); }
+  const proto = bits.slice(), Ep = E.slice();
+  let n = ones;
+  for (let k = n - 1; k >= 0; k--) { const t = tightest(); bits[t] = 0; splat(t, -1); rank[t] = k; }
+  bits.set(proto); E.set(Ep);
+  for (let k = n; k < N; k++) { const v = voidest(); bits[v] = 1; splat(v, 1); rank[v] = k; }
+  for (let p = 0; p < N; p++) rank[p] = (rank[p] + 0.5) / N;
+  return BLUE = rank;
+}
+
 async function exportGif(W, H, D, fps) {
   progress(0, 'Loading encoder…');
-  const { GIFEncoder, quantize, applyPalette } = await import('https://cdn.jsdelivr.net/npm/gifenc@1.0.3/dist/gifenc.esm.js');
-  const r = exportRenderer(W, H), N = Math.round(D * fps), cyc = cyclesFor(D);
+  const { GIFEncoder, quantize } = await import('https://cdn.jsdelivr.net/npm/gifenc@1.0.3/dist/gifenc.esm.js');
+  const r = exportRenderer(W, H), N = Math.round(D * fps), cyc = cyclesFor(D), P = W * H;
   const c2 = document.createElement('canvas'); c2.width = W; c2.height = H;
   const ctx = c2.getContext('2d', { willReadFrequently: true });
   // Grain is frozen (same seed every frame): animated grain flickers once cut to 256 colours,
   // and it stops unchanged pixels from being skipped, which made GIFs huge.
   const grab = i => { r.render(S, i / N, cyc, 0); ctx.drawImage(r.canvas, 0, 0); return ctx.getImageData(0, 0, W, H).data; };
-  // one global palette sampled across the loop → no palette flicker; last slot kept for "unchanged" pixels
-  const K = 8, step = Math.max(1, Math.floor((W * H) / 60000)), samples = [];
-  for (let k = 0; k < K; k++) { const d = grab(Math.floor(k * N / K)); for (let p = 0; p < W * H; p += step) samples.push(d[p*4], d[p*4+1], d[p*4+2], 255); }
-  const palette = quantize(new Uint8Array(samples), 255), T = palette.length;
-  palette.push([0, 0, 0]);
-  const B = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-  const HYST = 12;
-  const quant = i => {
-    const d = grab(i);
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-      const o = (y * W + x) * 4, t = (B[(y & 3) * 4 + (x & 3)] / 16 - 0.47) * 7;
-      d[o] = d[o] + t; d[o+1] = d[o+1] + t; d[o+2] = d[o+2] + t;
-    }
-    return [d, applyPalette(d, palette.slice(0, T))];
+
+  // 1 · Palette: one for the whole loop (no palette flicker). Sample 16 frames, seed with gifenc's
+  // quantizer, then refine with k-means so the 255 colours sit where the gradients actually are.
+  const K = 16, step = Math.max(1, Math.floor(P * K / 160000)), smp = [];
+  for (let k = 0; k < K; k++) {
+    const d = grab(Math.floor(k * N / K));
+    for (let p = (k * 7) % step; p < P; p += step) smp.push(d[p*4], d[p*4+1], d[p*4+2]);
+    progress(k / K * 0.15, 'Building palette…'); await tick();
+  }
+  const sp = new Uint8Array(smp.length / 3 * 4);
+  for (let i = 0, j = 0; i < smp.length; i += 3, j += 4) { sp[j] = smp[i]; sp[j+1] = smp[i+1]; sp[j+2] = smp[i+2]; sp[j+3] = 255; }
+  let pal = quantize(sp, 255).map(c => [c[0], c[1], c[2]]);
+  const WR = 2, WG = 4, WB = 3;   // perceptual weights: the eye is most sensitive to green, least to blue
+  const nearestIn = (pl, r0, g0, b0) => {
+    let best = 0, bd = Infinity;
+    for (let k = 0; k < pl.length; k++) { const c = pl[k], dr = c[0]-r0, dg = c[1]-g0, db = c[2]-b0, dd = WR*dr*dr + WG*dg*dg + WB*db*db; if (dd < bd) { bd = dd; best = k; } }
+    return best;
   };
-  // Hysteresis: a pixel keeps its shown colour unless that colour is now clearly off. Stops soft
-  // gradients "boiling" between neighbouring palette entries; unchanged pixels are stored as
-  // transparent, so they cost almost nothing. Returns a mask of the pixels that changed.
-  const settle = (shown, d, idx) => {
-    const changed = new Uint8Array(idx.length);
-    for (let p = 0, o = 0; p < idx.length; p++, o += 4) {
-      const k = shown[p];
-      if (idx[p] === k) continue;
-      const c = palette[k];
-      if (Math.abs(c[0] - d[o]) + Math.abs(c[1] - d[o+1]) + Math.abs(c[2] - d[o+2]) > HYST) { shown[p] = idx[p]; changed[p] = 1; }
-    }
-    return changed;
+  const M = smp.length / 3;
+  for (let it = 0; it < 6; it++) {
+    const acc = new Float64Array(pal.length * 4);
+    for (let i = 0; i < M; i++) { const r0 = smp[i*3], g0 = smp[i*3+1], b0 = smp[i*3+2], k = nearestIn(pal, r0, g0, b0); acc[k*4] += r0; acc[k*4+1] += g0; acc[k*4+2] += b0; acc[k*4+3]++; }
+    pal = pal.map((c, k) => acc[k*4+3] ? [acc[k*4] / acc[k*4+3], acc[k*4+1] / acc[k*4+3], acc[k*4+2] / acc[k*4+3]] : c);
+    progress(0.15 + it / 6 * 0.1, 'Refining palette…'); await tick();
+  }
+  pal = pal.map(c => c.map(v => Math.max(0, Math.min(255, Math.round(v)))));
+  const T = pal.length, palette = pal.concat([[0, 0, 0]]);   // last slot = "unchanged" (transparent)
+
+  // 2 · Dither: for each pixel take the nearest palette colour and the one on the other side of the
+  // true colour, then mix the two with the blue-noise threshold. The mix ratio adapts to how far apart
+  // the colours are, so dark, saturated gradients blend as smoothly as light ones.
+  const cache = new Int16Array(1 << 18).fill(-1);
+  const nearest = (r0, g0, b0) => {
+    const key = ((r0 >> 2) << 12) | ((g0 >> 2) << 6) | (b0 >> 2);
+    let k = cache[key]; if (k < 0) k = cache[key] = nearestIn(pal, (r0 & ~3) + 2, (g0 & ~3) + 2, (b0 & ~3) + 2);
+    return k;
   };
-  // Pass 1 runs the loop once without writing, so frame 0 starts from the state the last frame
-  // leaves behind — otherwise the wrap from last to first frame would visibly pop.
-  const shown = quant(0)[1];
+  const bn = blueNoise(), cl = v => v < 0 ? 0 : v > 255 ? 255 : v;
+  const ditherPx = (r0, g0, b0, x, y) => {
+    const a = nearest(r0, g0, b0), A = pal[a];
+    const b = nearest(cl(2*r0 - A[0]), cl(2*g0 - A[1]), cl(2*b0 - A[2]));
+    if (b === a) return a;
+    const B = pal[b], ur = B[0]-A[0], ug = B[1]-A[1], ub = B[2]-A[2];
+    const t = (WR*(r0-A[0])*ur + WG*(g0-A[1])*ug + WB*(b0-A[2])*ub) / (WR*ur*ur + WG*ug*ug + WB*ub*ub);
+    return t > bn[(y & 63) * 64 + (x & 63)] ? b : a;
+  };
+
+  // 3 · Frames: a pixel is redrawn only when its true colour has moved since it was last drawn
+  // (by more than a hair). Everything else is stored as transparent, which keeps files small —
+  // and because the dither is fixed per pixel, nothing goes stale or blotchy.
+  const EPS = 3;
+  const shown = new Uint8Array(P), src = new Uint8Array(P * 3);
+  const frame = (d, first) => {
+    const out = first ? shown : new Uint8Array(P);
+    for (let y = 0, p = 0; y < H; y++) for (let x = 0; x < W; x++, p++) {
+      const o = p * 4, s = p * 3, r0 = d[o], g0 = d[o+1], b0 = d[o+2];
+      if (!first && Math.abs(r0 - src[s]) <= EPS && Math.abs(g0 - src[s+1]) <= EPS && Math.abs(b0 - src[s+2]) <= EPS) { out[p] = T; continue; }
+      const k = ditherPx(r0, g0, b0, x, y);
+      src[s] = r0; src[s+1] = g0; src[s+2] = b0;
+      if (!first && k === shown[p]) { out[p] = T; continue; }
+      shown[p] = k; out[p] = k;
+    }
+    return out;
+  };
+  // Warm-up pass: run the loop once so frame 0 starts from the state the last frame leaves behind;
+  // otherwise the wrap from last to first frame would visibly pop.
+  frame(grab(0), true);
   for (let i = 1; i <= N; i++) {
     if (cancelReq) throw new Error('cancelled');
-    const [d, idx] = quant(i % N); settle(shown, d, idx);
-    if (i % 2 === 0) { progress(i / N * 0.4, `Preparing loop ${i} / ${N}`); await tick(); }
+    frame(grab(i % N), false);
+    if (i % 2 === 0) { progress(0.25 + i / N * 0.3, `Preparing loop ${i} / ${N}`); await tick(); }
   }
   const gif = GIFEncoder();
   let msDone = 0;
@@ -1000,13 +1061,12 @@ async function exportGif(W, H, D, fps) {
     if (cancelReq) throw new Error('cancelled');
     // GIF timing is in 1/100 s: hand out whole centiseconds so the loop lasts exactly D seconds
     const target = Math.round((i + 1) * 100 / fps) * 10, delay = target - msDone; msDone = target;
-    if (i === 0) gif.writeFrame(shown.slice(), W, H, { palette, delay, repeat: 0, dispose: 1 });
-    else {
-      const [d, idx] = quant(i), changed = settle(shown, d, idx), out = new Uint8Array(idx.length);
-      for (let p = 0; p < out.length; p++) out[p] = changed[p] ? shown[p] : T;
-      gif.writeFrame(out, W, H, { delay, transparent: true, transparentIndex: T, dispose: 1 });
-    }
-    progress(0.4 + i / N * 0.6, `Encoding frame ${i + 1} / ${N}`); await tick();
+    if (i === 0) {
+      // frame 0 must be complete: redraw from the warmed-up state
+      const d = grab(0); frame(d, false);
+      gif.writeFrame(shown.slice(), W, H, { palette, delay, repeat: 0, dispose: 1 });
+    } else gif.writeFrame(frame(grab(i), false), W, H, { delay, transparent: true, transparentIndex: T, dispose: 1 });
+    progress(0.55 + i / N * 0.45, `Encoding frame ${i + 1} / ${N}`); await tick();
   }
   gif.finish();
   await download(new Blob([gif.bytes()], { type: 'image/gif' }), 'gif');
