@@ -266,6 +266,7 @@ uniform float uPh, uTOff, uTurb, uCurv, uBlur, uGrain, uHi, uSpread, uShadow, uF
 uniform float uScale, uRot, uLineW;
 uniform float uOrg, uU, uCyc, uBr;   // organic motion: on/off, loop position 0..1, motion cycles, breaths per loop
 uniform float uMode;                 // 0 uniform · 1 organic · 2 ripple · 3 flow field · 4 interference
+uniform float uAmp, uCx, uRand, uStag; // motion amplitude ×, complexity 0..1 (0.5 = classic), randomness 0..1, phase offset 0..1
 uniform vec2 uOff;
 uniform int uN;
 uniform vec2 uFlow;
@@ -287,22 +288,35 @@ float orgPh(float sd){ return loopPh(uU - 0.55*sin(TAU*uU + sd)/TAU) + uTOff; }
 float curveY(int L, float x, float u, float ph){
   vec4 A = uLA[L]; vec4 B = uLB[L]; float sd = B.w;
   float mR = 1.0 - step(0.5, abs(uMode - 2.0)), mF = 1.0 - step(0.5, abs(uMode - 3.0)), mI = 1.0 - step(0.5, abs(uMode - 4.0));
+  // Complexity: 0 → one pure wave, 0.5 → the classic mix, 1 → extra harmonics and per-line drift.
+  float c2 = clamp(uCx*2.0, 0.0, 1.0), c3 = clamp(uCx*2.0 - 1.0, 0.0, 1.0);
+  // Per-line dice for Randomness (fixed per line + seed, so the loop stays seamless).
+  float r1 = hash(vec2(sd*1.37 + float(L)*7.13, u*13.71 + uTS.x));
+  float r2 = hash(vec2(u*29.3 + uTS.y, sd*2.71 + float(L)*3.3));
+  float r3 = hash(vec2(r1*91.7 + uTS.z, r2*47.3));
   // Ripple: each line runs a little behind the one before it, so a wave of energy travels across the stack.
   ph -= mR*u*3.6;
-  float br = uOrg*sin(TAU*uBr*uU + sd*1.9);            // breathing: swell and settle
-  float amp = A.z * mix(0.55, 1.35, uCurv) * (1.0 + 0.10*sin(sd*3.1 + u*4.0 + ph)) * (1.0 + 0.14*br);
+  // Phase offset: stagger lines along the stack and layers against each other.
+  ph -= uStag*(u*TAU*0.9 + float(L)*2.094);
+  // Randomness: each line gets its own head start; complexity adds a slow, eased drift per line.
+  ph += uRand*TAU*(r3 - 0.5) + c3*0.7*sin(TAU*uU + sd + u*3.0);
+  float br = uOrg*uAmp*sin(TAU*uBr*uU + sd*1.9);       // breathing: swell and settle
+  float amp = A.z * mix(0.55, 1.35, uCurv) * (1.0 + 0.10*uAmp*sin(sd*3.1 + u*4.0 + ph)) * (1.0 + 0.14*br)
+            * (1.0 + uRand*0.45*(r1 - 0.5));
   float w   = A.w * mix(1.45, 0.62, uCurv) * (1.0 + 0.18*u);
-  float cx  = 0.07*sin(sd + u*2.6 + ph) + 0.035*sin(sd*1.7 - u*1.9 - 2.0*ph) + uOrg*0.045*sin(TAU*uU + sd*2.3);
-  float gap = A.y + u*uSpread*(1.0 + 0.35*sin(sd*2.0 + u*3.0 - ph))*(1.0 + 0.3*br);
+  float cx  = uAmp*(0.07*sin(sd + u*2.6 + ph) + c2*0.035*sin(sd*1.7 - u*1.9 - 2.0*ph) + uOrg*0.045*sin(TAU*uU + sd*2.3));
+  float gap = A.y + u*uSpread*(1.0 + 0.35*uAmp*sin(sd*2.0 + u*3.0 - ph))*(1.0 + 0.3*br);
   float xx  = (x - cx)/w;
   float bowl = 1.0 - exp(-xx*xx);
-  float wave = 0.5 - 0.5*cos(xx*3.14159265 + u*0.9 + 0.35*sin(ph + u*2.0 + sd));
+  float wave = 0.5 - 0.5*cos(xx*3.14159265 + u*0.9 + 0.35*uAmp*sin(ph + u*2.0 + sd));
   float k = mix(0.6, 1.4, uCurv);
-  // Every phase below is a whole multiple of ph, so all three still loop seamlessly.
+  // Every phase below is a whole multiple of ph, so everything still loops seamlessly.
   float ext = mR*k*0.10*sin(3.4*x - ph + sd)                                          // ripple: travelling crest, offset per line
-            + mF*k*(0.11*sin(2.4*x - ph) + 0.035*sin(5.6*x - 2.0*ph + 1.3))           // flow field: one shared current, all lines in step
-            + mI*k*0.062*(sin(3.1*x - ph + u*2.2 + sd) + sin(5.3*x + 2.0*ph - u*3.4)); // interference: two waves crossing, beats shift along the stack
-  return A.x*(gap + amp*mix(wave, bowl, B.x)) + ext;
+            + mF*k*(0.11*sin(2.4*x - ph) + c2*0.035*sin(5.6*x - 2.0*ph + 1.3))        // flow field: one shared current, all lines in step
+            + mI*k*0.062*(sin(3.1*x - ph + u*2.2 + sd) + sin(5.3*x + 2.0*ph - u*3.4)) // interference: two waves crossing, beats shift along the stack
+            + c3*k*(0.028*sin(6.7*x + 2.0*ph + sd*1.3 + u*2.5) + 0.016*sin(10.3*x - 3.0*ph + u*4.1 + sd)) // complexity: finer layered harmonics
+            + uRand*k*(0.02 + 0.05*r2)*sin((1.8 + 4.5*r1)*x + (r2 < 0.5 ? -1.0 : 1.0)*(1.0 + floor(r3*2.999))*ph + r1*TAU); // randomness: odd wobble per line
+  return A.x*(gap + amp*mix(wave, bowl, B.x)) + uAmp*ext;
 }
 
 void main(){
@@ -312,11 +326,12 @@ void main(){
   vec2 p = mat2(cr, -sr, sr, cr)*(p0 - uOff)/uScale;
   float ph = uOrg > 0.5 ? orgPh(0.0) : uPh + uTOff;
   float T = uTurb;
-  vec2 q = p + T*0.07*vec2(
-      sin(p.y*3.7 + ph + uTS.x) + 0.55*sin(p.y*8.3 - p.x*2.9 - 2.0*ph + uTS.y),
-      sin(p.x*3.1 - ph + uTS.z) + 0.55*sin(p.x*7.1 + p.y*3.4 + 2.0*ph + uTS.x*1.3));
+  float c2 = clamp(uCx*2.0, 0.0, 1.0);
+  vec2 q = p + uAmp*T*0.07*vec2(
+      sin(p.y*3.7 + ph + uTS.x) + c2*0.55*sin(p.y*8.3 - p.x*2.9 - 2.0*ph + uTS.y),
+      sin(p.x*3.1 - ph + uTS.z) + c2*0.55*sin(p.x*7.1 + p.y*3.4 + 2.0*ph + uTS.x*1.3));
   float fd = dot(q, uFlow);
-  float flowD = (0.016 + 0.03*T)*sin(fd*4.2 - ph + uTS.y) + (0.006 + 0.016*T)*sin(fd*9.5 - 2.0*ph + uTS.z);
+  float flowD = uAmp*((0.016 + 0.03*T)*sin(fd*4.2 - ph + uTS.y) + c2*(0.006 + 0.016*T)*sin(fd*9.5 - 2.0*ph + uTS.z));
 
   vec3 col = mix(uBg0, uBg1, smoothstep(-0.55, 0.55, p0.y));
   float hi = 0.0;
@@ -383,7 +398,7 @@ const PALETTES = [
 ];
 
 const DEFAULT = {
-  time:0, speed:0.5, motion:'uniform', flow:0, turb:0.22, density:3, curv:0.55, spread:0.035, soft:0.3, shadow:1, hi:0.7, grain:0.3,
+  time:0, speed:0.5, motion:'uniform', mAmp:1, mCx:0.5, mRand:0, mStag:0, flow:0, turb:0.22, density:3, curv:0.55, spread:0.035, soft:0.3, shadow:1, hi:0.7, grain:0.3,
   lineW:1, scale:1, rot:0, ox:0, oy:0, layout:'pinch',
   duration:12, aspect:'16:9', cw:1920, ch:1080,
   pal:{...PALETTES[0]},
@@ -437,6 +452,10 @@ function createRenderer(canvas, preserve) {
       gl.uniform1f(loc('uTOff'), s.time * 2 * Math.PI);
       gl.uniform1f(loc('uOrg'), s.motion === 'organic' ? 1 : 0);
       gl.uniform1f(loc('uMode'), Math.max(0, MOTION_KEYS.indexOf(s.motion)));
+      gl.uniform1f(loc('uAmp'), s.mAmp ?? 1);
+      gl.uniform1f(loc('uCx'), s.mCx ?? 0.5);
+      gl.uniform1f(loc('uRand'), s.mRand ?? 0);
+      gl.uniform1f(loc('uStag'), s.mStag ?? 0);
       gl.uniform1f(loc('uU'), u);
       gl.uniform1f(loc('uCyc'), cycles);
       gl.uniform1f(loc('uBr'), Math.max(1, Math.round(cycles / 2)));
@@ -559,10 +578,14 @@ new ResizeObserver(layout).observe($('stage'));
 const pct = v => Math.round(v * 100) + '%';
 const CONTROLS = {
   motion: [
-    ['time', 'Time', 0, 1, 0.001, v => (v * 100).toFixed(0)],
     ['speed', 'Speed', 0.1, 3, 0.01, v => v.toFixed(2) + '×'],
-    ['flow', 'Flow direction', 0, 360, 1, v => `<md-icon style="transform:rotate(${-v}deg)">arrow_forward</md-icon>${Math.round(v)}°`],
+    ['mAmp', 'Amplitude', 0, 2, 0.01, pct],
+    ['mCx', 'Complexity', 0, 1, 0.01, pct],
+    ['mRand', 'Randomness', 0, 1, 0.01, pct],
+    ['mStag', 'Phase offset', 0, 1, 0.01, pct],
     ['turb', 'Turbulence', 0, 1, 0.01, pct],
+    ['flow', 'Flow direction', 0, 360, 1, v => `<md-icon style="transform:rotate(${-v}deg)">arrow_forward</md-icon>${Math.round(v)}°`],
+    ['time', 'Time', 0, 1, 0.001, v => (v * 100).toFixed(0)],
   ],
   form: [
     ['density', 'Line density', 1, 16, 1, v => v],
@@ -786,7 +809,9 @@ function explore() {
   }
   if (lock.motion) {
     n.motion = pick(MOTION_KEYS);
-    n.speed = rnd(0.25, 1.4); n.flow = pick([0, 180, rnd(0, 360)]); n.turb = rnd(0.05, 0.6); n.time = Math.random();
+    n.speed = rnd(0.25, 1.4);
+    n.mAmp = rnd(0.7, 1.4); n.mCx = rnd(0.2, 0.9);
+    n.mRand = Math.random() < 0.5 ? 0 : rnd(0.1, 0.6); n.mStag = Math.random() < 0.5 ? 0 : rnd(0.1, 0.7); n.flow = pick([0, 180, rnd(0, 360)]); n.turb = rnd(0.05, 0.6); n.time = Math.random();
     n.ts = [rnd(0, 6.28), rnd(0, 6.28), rnd(0, 6.28)];
     n.layers.forEach(l => l.seed = rnd(0, 6.28));
   }
